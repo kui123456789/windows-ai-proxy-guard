@@ -1,0 +1,17 @@
+# Local backups & logs
+backups/
+*.bak*
+*.log
+*.tmp
+
+# Local private configs
+targets.local.json
+*.local.json
+config.json
+guiNDB.db*
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

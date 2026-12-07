@@ -1,0 +1,296 @@
+{
+  "_comment": "Reference Xray / v2rayN layered routing + remote-DoH DNS blueprint (NOT a raw drop-in v2rayN GUI import array; import individual rules into v2rayN Routing Settings or adapt the dns/routing blocks into your Xray config).",
+  "compatibility": {
+    "v2rayn_v6_v7": "Stores routing sets in guiConfigs/guiNDB.db (SQLite RoutingItem.RuleSet) and generates binConfigs/config.json; default access log is guiLogs/Vaccess_YYYY-MM-DD.txt.",
+    "v2rayn_v5": "Stores settings in guiConfigs/guiNConfig.json; sample access log path may be Vaccess.log. Always check generated config.json log.access."
+  },
+  "inbound_hardening": {
+    "listen": "127.0.0.1",
+    "note": "Explicitly set listen to 127.0.0.1 (omitting listen in Xray defaults to 0.0.0.0 / all interfaces)."
+  },
+  "dns": {
+    "hosts": {
+      "cloudflare-dns.com": "1.1.1.1",
+      "dns.alidns.com": "223.5.5.5"
+    },
+    "servers": [
+      {
+        "tag": "remote-ai-dns",
+        "address": "https://cloudflare-dns.com/dns-query",
+        "skipFallback": true,
+        "domains": [
+          "geosite:anthropic",
+          "geosite:openai",
+          "geosite:category-ai-!cn",
+          "domain:claude.ai",
+          "domain:claude.com",
+          "domain:clau.de",
+          "domain:anthropic.com",
+          "domain:claudeusercontent.com",
+          "domain:sentry.io",
+          "domain:statsigapi.net",
+          "domain:featuregates.org",
+          "domain:intercom.io",
+          "domain:intercomcdn.com",
+          "domain:stripe.com",
+          "domain:stripe.network",
+          "domain:stripecdn.com",
+          "domain:hcaptcha.com",
+          "domain:arkoselabs.com",
+          "domain:funcaptcha.com",
+          "full:accounts.google.com",
+          "full:oauth2.googleapis.com",
+          "full:pay.google.com",
+          "full:payments.google.com",
+          "full:challenges.cloudflare.com",
+          "full:turnstile.cloudflare.com"
+        ]
+      },
+      {
+        "tag": "direct-cn-dns",
+        "address": "https://dns.alidns.com/dns-query",
+        "skipFallback": true,
+        "domains": [
+          "geosite:private",
+          "geosite:cn",
+          "geosite:geolocation-cn"
+        ]
+      },
+      {
+        "tag": "remote-default-dns",
+        "address": "https://cloudflare-dns.com/dns-query"
+      }
+    ]
+  },
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "order": 0,
+        "remarks": "00-Force remote DoH DNS queries via proxy and CN DoH via direct",
+        "inboundTag": ["remote-ai-dns", "remote-default-dns"],
+        "outboundTag": "proxy",
+        "enabled": true
+      },
+      {
+        "order": 1,
+        "remarks": "00b-Route CN DoH direct",
+        "inboundTag": ["direct-cn-dns"],
+        "outboundTag": "direct",
+        "enabled": true
+      },
+      {
+        "order": 2,
+        "remarks": "01-Block IPv6 leak probes",
+        "outboundTag": "block",
+        "enabled": true,
+        "domain": [
+          "full:api6.ipify.org",
+          "full:v6.ident.me"
+        ]
+      },
+      {
+        "order": 3,
+        "remarks": "02-Bypass LAN and virtual private IP ranges",
+        "outboundTag": "direct",
+        "enabled": true,
+        "ip": [
+          "geoip:private",
+          "100.64.0.0/10"
+        ]
+      },
+      {
+        "order": 4,
+        "remarks": "03-Bypass LAN and OS connectivity check domains",
+        "outboundTag": "direct",
+        "enabled": true,
+        "domain": [
+          "geosite:private",
+          "full:dns.msftncsi.com",
+          "full:www.msftconnecttest.com",
+          "full:connectivitycheck.gstatic.com"
+        ]
+      },
+      {
+        "order": 5,
+        "remarks": "04-Optional local game / virtual NIC process direct (enable and customize as needed)",
+        "outboundTag": "direct",
+        "enabled": false,
+        "process": [
+          "example-game.exe"
+        ]
+      },
+      {
+        "order": 6,
+        "remarks": "05-Block QUIC (UDP/443) AFTER LAN/game direct and BEFORE AI proxy",
+        "outboundTag": "block",
+        "enabled": true,
+        "network": "udp",
+        "port": "443"
+      },
+      {
+        "order": 7,
+        "remarks": "06-Force AI suite, auth, payment, captcha, support, and Sentry via proxy",
+        "outboundTag": "proxy",
+        "enabled": true,
+        "domain": [
+          "geosite:anthropic",
+          "geosite:openai",
+          "geosite:category-ai-!cn",
+          "domain:claude.ai",
+          "domain:claude.com",
+          "domain:clau.de",
+          "domain:anthropic.com",
+          "domain:claudeusercontent.com",
+          "domain:openai.com",
+          "domain:openai.org",
+          "domain:chatgpt.com",
+          "domain:oaistatic.com",
+          "domain:oaiusercontent.com",
+          "domain:oaistatsig.com",
+          "domain:auth.openai.com",
+          "domain:sora.com",
+          "full:ab.chatgpt.com",
+          "full:statsigcdn.openai.com",
+          "domain:gemini.google.com",
+          "domain:aistudio.google.com",
+          "domain:notebooklm.google.com",
+          "domain:generativelanguage.googleapis.com",
+          "domain:cloudcode-pa.googleapis.com",
+          "domain:daily-cloudcode-pa.googleapis.com",
+          "domain:antigravity.google",
+          "domain:cursor.com",
+          "domain:cursor.sh",
+          "domain:windsurf.com",
+          "domain:codeium.com",
+          "domain:kiro.dev",
+          "domain:augmentcode.com",
+          "domain:githubcopilot.com",
+          "domain:perplexity.ai",
+          "domain:x.ai",
+          "domain:grok.com",
+          "domain:mistral.ai",
+          "domain:cohere.com",
+          "domain:groq.com",
+          "domain:openrouter.ai",
+          "domain:huggingface.co",
+          "domain:poe.com",
+          "domain:midjourney.com",
+          "domain:elevenlabs.io",
+          "domain:suno.com",
+          "domain:suno.ai",
+          "domain:replicate.com",
+          "domain:replit.com",
+          "domain:together.ai",
+          "domain:fireworks.ai",
+          "domain:cerebras.ai",
+          "domain:lovable.dev",
+          "domain:bolt.new",
+          "domain:v0.dev",
+          "domain:devin.ai",
+          "domain:cognition.ai",
+          "domain:manus.im",
+          "domain:meta.ai",
+          "domain:sentry.io",
+          "domain:statsigapi.net",
+          "domain:featuregates.org",
+          "domain:intercom.io",
+          "domain:intercomcdn.com",
+          "domain:stripe.com",
+          "domain:stripe.network",
+          "domain:stripecdn.com",
+          "domain:hcaptcha.com",
+          "domain:recaptcha.net",
+          "domain:arkoselabs.com",
+          "domain:funcaptcha.com",
+          "full:challenges.cloudflare.com",
+          "full:turnstile.cloudflare.com",
+          "domain:auth0.com",
+          "domain:clerk.com",
+          "domain:clerk.accounts.dev",
+          "domain:workos.com",
+          "domain:workoscdn.com",
+          "domain:stytch.com",
+          "full:accounts.google.com",
+          "full:oauth2.googleapis.com",
+          "full:pay.google.com",
+          "full:payments.google.com",
+          "domain:paypal.com",
+          "domain:paypalobjects.com",
+          "domain:paddle.com",
+          "domain:paddlecdn.com",
+          "domain:lemonsqueezy.com",
+          "domain:adyen.com",
+          "domain:adyenpayments.com",
+          "domain:braintree-api.com",
+          "domain:braintreegateway.com",
+          "domain:cardinalcommerce.com",
+          "domain:chargebee.com",
+          "domain:checkout.com",
+          "domain:recurly.com",
+          "domain:forter.com",
+          "domain:fpjs.io",
+          "domain:sift.com",
+          "domain:siftscience.com",
+          "domain:link.com",
+          "domain:aws.dev",
+          "domain:signin.aws",
+          "full:signin.aws.amazon.com",
+          "full:oidc.us-east-1.amazonaws.com",
+          "full:portal.sso.us-east-1.amazonaws.com",
+          "full:profile.aws.amazon.com",
+          "full:codewhisperer.us-east-1.amazonaws.com"
+        ]
+      },
+      {
+        "order": 8,
+        "remarks": "07-Force IP reputation / leak check sites via proxy",
+        "outboundTag": "proxy",
+        "enabled": true,
+        "domain": [
+          "domain:ipinfo.io",
+          "domain:ipapi.co",
+          "domain:scamalytics.com",
+          "domain:browserleaks.com",
+          "domain:ipleak.net",
+          "domain:whoer.net",
+          "domain:ip.sb",
+          "domain:ifconfig.me"
+        ]
+      },
+      {
+        "order": 9,
+        "remarks": "08-Block ads and telemetry (placed after AI rules, before broad Google proxy)",
+        "outboundTag": "block",
+        "enabled": true,
+        "domain": [
+          "geosite:category-ads-all"
+        ]
+      },
+      {
+        "order": 10,
+        "remarks": "09-Proxy Google, GitHub, and common overseas services",
+        "outboundTag": "proxy",
+        "enabled": true,
+        "domain": [
+          "geosite:google",
+          "geosite:github",
+          "geosite:geolocation-!cn"
+        ]
+      },
+      {
+        "order": 11,
+        "remarks": "10-Bypass domestic CN IPs and CN domains",
+        "outboundTag": "direct",
+        "enabled": true,
+        "ip": [
+          "geoip:cn"
+        ],
+        "domain": [
+          "geosite:cn",
+          "geosite:geolocation-cn"
+        ]
+      }
+    ]
+  }
+}

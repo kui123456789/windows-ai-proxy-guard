@@ -1,0 +1,31 @@
+{
+  "_comment": "Optional extra targets for scripts/sync-ai-firewall-lock.ps1 -TargetsJson. Supports %USERPROFILE% and %ProgramFiles% expansion. Built-in Claude Desktop (MSIX/Store + helpers) and Claude Code CLI do not need to be listed here.",
+  "targets": [
+    {
+      "kind": "static",
+      "name": "Example Electron Companion",
+      "path": "%USERPROFILE%\\AppData\\Local\\Programs\\example-app\\ExampleApp.exe",
+      "scope": "public-block",
+      "optional": true,
+      "description": "Allow loopback + RFC1918 + 100.64.0.0/10 virtual LAN; block all public IPv4/IPv6."
+    },
+    {
+      "kind": "junction-binary",
+      "name": "Example Junction Browser",
+      "junctionDir": "%ProgramFiles%\\ExampleVendor\\Browser\\Application\\Current",
+      "relativeExe": "browser.exe",
+      "scope": "public-block",
+      "optional": true,
+      "description": "Locks both the junction path and the resolved real non-junction path for WFP matching."
+    },
+    {
+      "kind": "dynamic-glob",
+      "namePrefix": "Example Staged Worker",
+      "rootDir": "%USERPROFILE%\\AppData\\Local\\example-app\\worker-profiles",
+      "filter": "Worker.exe",
+      "scope": "public-block",
+      "optional": true,
+      "description": "Recursively locks versioned/staged copies and auto-removes stale rules after upgrades."
+    }
+  ]
+}
