@@ -183,23 +183,32 @@ if ($instSrc -match '(?s)<EventTrigger>\s*<Enabled>true</Enabled>\s*<Subscriptio
 $tmpBadJson1 = Join-Path $env:TEMP ('aiproxyguard-badbool-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
 $tmpBadJson2 = Join-Path $env:TEMP ('aiproxyguard-badtrav-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
 $tmpBadJson3 = Join-Path $env:TEMP ('aiproxyguard-badarr-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+$tmpJuncBase = Join-Path $env:TEMP ('aiproxyguard-juncneg-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$tmpJuncLink = Join-Path $tmpJuncBase 'npm_link'
+$tmpJuncReal = Join-Path $tmpJuncBase 'npm_real'
 try {
+    New-Item -ItemType Directory -Path $tmpJuncReal -Force | Out-Null
+    & cmd.exe /c mklink /J "`"$tmpJuncLink`"" "`"$tmpJuncReal`"" 2>&1 | Out-Null
     '{"targets":[{"kind":"static","name":"BadBool","path":"C:\\Windows\\notepad.exe","optional":"false"}]}' | Set-Content -LiteralPath $tmpBadJson1 -Encoding UTF8
     '{"targets":[{"kind":"junction-binary","name":"BadTrav","junctionDir":"C:\\Program Files","relativeExe":"..\\Windows\\notepad.exe"}]}' | Set-Content -LiteralPath $tmpBadJson2 -Encoding UTF8
     '{"targets":{"kind":"static","name":"NotArray","path":"C:\\Windows\\notepad.exe"}}' | Set-Content -LiteralPath $tmpBadJson3 -Encoding UTF8
 
     $negCases = @(
-        @{ Name = 'Status+Uninstall';   Args = @{ Status = $true; Uninstall = $true };               Expect = 'cannot be combined' },
-        @{ Name = 'Status+DryRun';      Args = @{ Status = $true; DryRun = $true };                  Expect = 'cannot be combined' },
-        @{ Name = 'BadTaskName';        Args = @{ TaskName = 'bad&name'; DryRun = $true };           Expect = 'Invalid TaskName' },
-        @{ Name = 'BadRulePrefix';      Args = @{ RulePrefix = 'bad[0]'; DryRun = $true };           Expect = 'Invalid RulePrefix' },
-        @{ Name = 'UserDirDeployDir';   Args = @{ DeployDir = "$env:TEMP\Guard"; DryRun = $true };   Expect = 'dedicated subdirectory under' },
-        @{ Name = 'NestedDeployDir';    Args = @{ DeployDir = "$env:ProgramData\A\B"; DryRun = $true }; Expect = 'single dedicated child' },
-        @{ Name = 'DriveRootUserHome';  Args = @{ UserHome = 'C:\'; DryRun = $true };                Expect = 'cannot be a drive root' },
-        @{ Name = 'MissingTargetsJson'; Args = @{ TargetsJson = 'C:\NoSuchFile_9999.json'; DryRun = $true }; Expect = 'TargetsJson file not found' },
-        @{ Name = 'StringBoolTargets';  Args = @{ TargetsJson = $tmpBadJson1; DryRun = $true };      Expect = 'JSON boolean' },
-        @{ Name = 'TraversalTargets';   Args = @{ TargetsJson = $tmpBadJson2; DryRun = $true };      Expect = 'Invalid relativeExe' },
-        @{ Name = 'SingleObjTargets';   Args = @{ TargetsJson = $tmpBadJson3; DryRun = $true };      Expect = 'JSON array property' }
+        @{ Name = 'Status+Uninstall';      Args = @{ Status = $true; Uninstall = $true };               Expect = 'cannot be combined' },
+        @{ Name = 'Status+DryRun';         Args = @{ Status = $true; DryRun = $true };                  Expect = 'cannot be combined' },
+        @{ Name = 'BadTaskName';           Args = @{ TaskName = 'bad&name'; DryRun = $true };           Expect = 'Invalid TaskName' },
+        @{ Name = 'BadRulePrefix';         Args = @{ RulePrefix = 'bad[0]'; DryRun = $true };           Expect = 'Invalid RulePrefix' },
+        @{ Name = 'UserDirDeployDir';      Args = @{ DeployDir = "$env:TEMP\Guard"; DryRun = $true };   Expect = 'dedicated subdirectory under' },
+        @{ Name = 'NestedDeployDir';       Args = @{ DeployDir = "$env:ProgramData\A\B"; DryRun = $true }; Expect = 'single dedicated child' },
+        @{ Name = 'DriveRootUserHome';     Args = @{ UserHome = 'C:\'; DryRun = $true };                Expect = 'cannot be a drive root' },
+        @{ Name = 'DriveRootNpmGlobalDir'; Args = @{ NpmGlobalDir = 'C:\'; DryRun = $true };            Expect = 'cannot be a drive root' },
+        @{ Name = 'MissingNpmGlobalDir';   Args = @{ NpmGlobalDir = 'C:\NoSuchNpmDir_9999'; DryRun = $true }; Expect = 'does not exist' },
+        @{ Name = 'UncNpmGlobalDir';       Args = @{ NpmGlobalDir = '\\server\share\npm'; DryRun = $true };   Expect = 'Invalid NpmGlobalDir' },
+        @{ Name = 'JunctionNpmGlobalDir';  Args = @{ NpmGlobalDir = $tmpJuncLink; DryRun = $true };     Expect = 'Refusing reparse point in NpmGlobalDir' },
+        @{ Name = 'MissingTargetsJson';    Args = @{ TargetsJson = 'C:\NoSuchFile_9999.json'; DryRun = $true }; Expect = 'TargetsJson file not found' },
+        @{ Name = 'StringBoolTargets';     Args = @{ TargetsJson = $tmpBadJson1; DryRun = $true };      Expect = 'JSON boolean' },
+        @{ Name = 'TraversalTargets';      Args = @{ TargetsJson = $tmpBadJson2; DryRun = $true };      Expect = 'Invalid relativeExe' },
+        @{ Name = 'SingleObjTargets';      Args = @{ TargetsJson = $tmpBadJson3; DryRun = $true };      Expect = 'JSON array property' }
     )
     $negPassed = 0
     foreach ($nc in $negCases) {
@@ -220,7 +229,59 @@ try {
         Pass "Negative validation rejected $negPassed/$($negCases.Count) invalid inputs with exact error checks"
     }
 } finally {
-    Remove-Item -LiteralPath $tmpBadJson1, $tmpBadJson2, $tmpBadJson3 -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tmpJuncLink) { & cmd.exe /c rmdir "`"$tmpJuncLink`"" 2>&1 | Out-Null }
+    Remove-Item -LiteralPath $tmpBadJson1, $tmpBadJson2, $tmpBadJson3, $tmpJuncBase -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 8b. Embedded claude-code & global npm Claude Agent SDK discovery + reparse-point rejection tests
+$fakeRoot    = Join-Path $env:TEMP ('aiproxyguard-fakehome-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$fakeHome    = Join-Path $fakeRoot 'home'
+$fakeNpmPhys = Join-Path $fakeRoot 'moved-npm'
+$fakeJuncTgt = Join-Path $fakeRoot 'junc-target'
+$evilJunc    = Join-Path $fakeHome 'AppData\Local\Claude-Data\claude_evil'
+try {
+    $embDir  = Join-Path $fakeHome 'AppData\Local\Claude-Data\claude_testpkg\claude-code\2.1.999\abcd1234ef56'
+    $npmDir1 = Join-Path $fakeHome 'AppData\Roaming\npm\node_modules\@anthropic-ai\claude-agent-sdk-win32-x64'
+    $npmDir2 = Join-Path $fakeHome 'AppData\Roaming\npm\node_modules\@scope\tool\node_modules\@anthropic-ai\claude-agent-sdk-win32-x64'
+    $npmDir3 = Join-Path $fakeNpmPhys 'node_modules\@anthropic-ai\claude-agent-sdk-win32-x64'
+    foreach ($d in @($embDir, $npmDir1, $npmDir2, $npmDir3, $fakeJuncTgt)) {
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+    }
+    foreach ($f in @((Join-Path $embDir 'claude.exe'), (Join-Path $npmDir1 'claude.exe'), (Join-Path $npmDir2 'claude.exe'), (Join-Path $npmDir3 'claude.exe'))) {
+        [System.IO.File]::WriteAllBytes($f, [byte[]]@())
+    }
+
+    $discOut = (& $ps51 -NoProfile -ExecutionPolicy Bypass -File $syncScript -UserHome $fakeHome -SkipClaudeDesktop -SkipClaudeCli -OnlyIfChanged -DryRun 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -and $discOut -match 'ActiveTargets=3' -and $discOut -match 'DiscoveryErrors=0' -and $discOut -match 'Claude Desktop embedded Code' -and $discOut -match 'Claude npm SDK') {
+        Pass 'Embedded claude-code + direct/nested npm Claude Agent SDK discovery passed (3 targets, 0 errors)'
+    } else {
+        Fail "Embedded/npm SDK discovery test failed (rc=$LASTEXITCODE): $discOut"
+    }
+
+    $npmPhysOut = (& $ps51 -NoProfile -ExecutionPolicy Bypass -File $syncScript -UserHome $fakeHome -NpmGlobalDir $fakeNpmPhys -SkipClaudeDesktop -SkipClaudeCli -SkipClaudeEmbeddedCode -OnlyIfChanged -DryRun 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -and $npmPhysOut -match 'ActiveTargets=1' -and $npmPhysOut -match 'DiscoveryErrors=0' -and $npmPhysOut -match 'Claude npm SDK') {
+        Pass 'Explicit -NpmGlobalDir physical path discovery passed (1 target, 0 errors)'
+    } else {
+        Fail "Explicit -NpmGlobalDir test failed (rc=$LASTEXITCODE): $npmPhysOut"
+    }
+
+    & cmd.exe /c mklink /J "`"$evilJunc`"" "`"$fakeJuncTgt`"" 2>&1 | Out-Null
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $rpOut = (& $ps51 -NoProfile -ExecutionPolicy Bypass -File $syncScript -UserHome $fakeHome -SkipClaudeDesktop -SkipClaudeCli -SkipClaudeNpmSdk -OnlyIfChanged -DryRun 2>&1 | Out-String)
+        $rpRc  = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rpRc -ne 0 -and $rpOut -match 'Refusing reparse point' -and $rpOut -match 'DiscoveryErrors=1') {
+        Pass 'Reparse point inside Claude-Data strictly rejected (DiscoveryErrors=1)'
+    } else {
+        Fail "Claude-Data reparse point rejection test failed (rc=$rpRc): $rpOut"
+    }
+} finally {
+    if (Test-Path -LiteralPath $evilJunc) { & cmd.exe /c rmdir "`"$evilJunc`"" 2>&1 | Out-Null }
+    Remove-Item -LiteralPath $fakeRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # 9. Audit script behavioral tests (offline fixture: leak detection rc=2, scrubbing IPv6/query/UUID, clean rc=0)
@@ -281,10 +342,53 @@ if ($pyCmd) {
             Fail "audit-proxy-leak.py corrupt JSON test failed (rc=$LASTEXITCODE): $corruptOut"
         }
 
+        # Verify Claude Code settings.json audit, secret scrubbing, and --strict-hardening
+        $weakSettings = Join-Path $fixDir 'settings_weak.json'
+        $hardSettings = Join-Path $fixDir 'settings_hardened.json'
+        $dummySecret  = 'DUMMY_SECRET_TOKEN_98765'
+        @{
+            env = @{
+                DISABLE_TELEMETRY = '1'
+                HTTP_PROXY        = 'http://demo_user:demo_pass@127.0.0.1:10808'
+                CUSTOM_TOKEN      = $dummySecret
+            }
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $weakSettings -Encoding UTF8
+        @{
+            env = @{
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+                DISABLE_TELEMETRY                        = '1'
+                DISABLE_ERROR_REPORTING                  = '1'
+                CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY      = '1'
+                HTTP_PROXY                               = 'http://127.0.0.1:10808'
+                HTTPS_PROXY                              = 'http://127.0.0.1:10808'
+            }
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $hardSettings -Encoding UTF8
+
+        $weakOut = (& python -B $auditPy --skip-windows-runtime --config-path $cleanCfg --access-log $cleanLog --claude-log-dir $fixDir --claude-settings $weakSettings --since '2026-12-07 20:39:00' --until '2026-12-07 20:45:00' 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $weakOut -match 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=UNSET_OR_OFF' -and $weakOut -match 'HTTP_PROXY=loopback' -and $weakOut -notmatch 'demo_user' -and $weakOut -notmatch 'demo_pass' -and $weakOut -notmatch $dummySecret) {
+            Pass 'audit-proxy-leak.py audited Claude settings with advisory (rc=0) and zero secret/credential leak'
+        } else {
+            Fail "audit-proxy-leak.py weak settings test failed (rc=$LASTEXITCODE): $weakOut"
+        }
+
+        $strictFailOut = (& python -B $auditPy --skip-windows-runtime --strict-hardening --config-path $cleanCfg --access-log $cleanLog --claude-log-dir $fixDir --claude-settings $weakSettings --since '2026-12-07 20:39:00' --until '2026-12-07 20:45:00' 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 2 -and $strictFailOut -match 'hardening_gap:claude_code_privacy_flags_missing') {
+            Pass 'audit-proxy-leak.py --strict-hardening flagged missing Claude privacy flags (rc=2)'
+        } else {
+            Fail "audit-proxy-leak.py strict weak settings test failed (rc=$LASTEXITCODE): $strictFailOut"
+        }
+
+        $strictOkOut = (& python -B $auditPy --skip-windows-runtime --strict-hardening --config-path $cleanCfg --access-log $cleanLog --claude-log-dir $fixDir --claude-settings $hardSettings --since '2026-12-07 20:39:00' --until '2026-12-07 20:45:00' 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $strictOkOut -match 'RESULT=CLEAN' -and $strictOkOut -match 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=ON') {
+            Pass 'audit-proxy-leak.py --strict-hardening passed fully hardened Claude settings (rc=0)'
+        } else {
+            Fail "audit-proxy-leak.py strict hardened settings test failed (rc=$LASTEXITCODE): $strictOkOut"
+        }
+
         $liveOut = (& python -B $auditPy --rule-prefix AiProxyGuard 2>&1 | Out-String)
         $liveRc  = $LASTEXITCODE
-        if (($liveRc -eq 0 -or $liveRc -eq 3) -and $liveOut -match 'RunningProxyProcesses:') {
-            Pass "audit-proxy-leak.py live Windows runtime query succeeded (rc=$liveRc)"
+        if (($liveRc -eq 0 -or $liveRc -eq 3) -and $liveOut -match 'RunningProxyProcesses:' -and $liveOut -match 'ExtraClaudeBinaries:' -and $liveOut -match 'WindowsSMHNR:' -and $liveOut -match 'BrowserWebRTC\(Edge\):' -and $liveOut -match 'SystemTimeZone:') {
+            Pass "audit-proxy-leak.py live Windows runtime query succeeded with new hardening checks (rc=$liveRc)"
         } else {
             Fail "audit-proxy-leak.py live query failed (rc=$liveRc): $liveOut"
         }

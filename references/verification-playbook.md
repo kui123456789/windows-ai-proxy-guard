@@ -25,6 +25,12 @@ Expected: `PRECHECK_OK=True`, `MissingTargets=0`, `DiscoveryErrors=0`, `Enforcem
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR\scripts\install-firewall-autosync.ps1"
 ```
 
+If your global `%APPDATA%\npm` directory was moved to another local fixed drive via a directory junction, pass `-NpmGlobalDir` so the `SYSTEM` task pins the physical path explicitly without relying on junction resolution:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR\scripts\install-firewall-autosync.ps1" -NpmGlobalDir "D:\path\to\npm"
+```
+
 Expected:
 - `Deployed, ACL-purged & SHA256-verified: C:\ProgramData\AiProxyGuard\sync-ai-firewall-lock.ps1`
 - `SELF_TEST: NewRun=True State=Ready ... LastResult=0 ActiveRules=<N>`
@@ -109,8 +115,29 @@ try {
    ```powershell
    python -B "$SKILL_DIR\scripts\audit-proxy-leak.py" --v2rayn-dir "<v2rayN-dir>" --rule-prefix AiProxyGuard --window-minutes 60
    ```
-   Exit codes: `0` = verified clean, `2` = leak/bypass detected, `3` = incomplete evidence or collection error.
+   Add `--strict-hardening` to enforce host SMHNR, Chrome/Edge WebRTC policy, and Claude Code privacy env flags as exit code `2` checks (and `--npm-global-dir "<physical-path>"` if global npm is relocated).
+   Exit codes: `0` = verified clean, `2` = leak/bypass (or strict hardening gap) detected, `3` = incomplete evidence or collection error.
 4. **Optional fail-closed offline test:** Temporarily exit your local proxy client (`v2rayN`) and attempt a Claude Desktop request; verify it fails closed with zero public TCP/UDP sockets.
+
+## 4b. Host Hardening & Post-Node-Switch Checklist
+
+Run these checks whenever setting up a machine or switching your proxy exit node to another country:
+
+1. **Disable Windows SMHNR (Admin PowerShell, recommended when TUN coexists with a physical NIC using local/ISP DNS):**
+   ```powershell
+   New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Force | Out-Null
+   New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name 'DisableSmartNameResolution' -PropertyType DWord -Value 1 -Force | Out-Null
+   ```
+   *(Back up the key first with `reg export`; reboot Windows so `Dnscache` reloads the policy.)*
+2. **Verify Browser WebRTC Policies (note the different policy names for Chrome vs Edge):**
+   - **Chrome:** `HKLM` or `HKCU:\SOFTWARE\Policies\Google\Chrome\WebRtcIPHandlingPolicy` (`REG_SZ`) = `disable_non_proxied_udp` (verify in `chrome://policy`).
+   - **Microsoft Edge:** `HKLM` or `HKCU:\SOFTWARE\Policies\Microsoft\Edge\WebRtcLocalhostIpHandling` (`REG_SZ`) = `disable_non_proxied_udp` (verify in `edge://policy`; do **not** use Chrome's `WebRtcIPHandlingPolicy`).
+3. **Verify Claude Code Non-Essential Traffic Flags (`%USERPROFILE%\.claude\settings.json`):**
+   Ensure `env` includes `"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"`, `"DISABLE_TELEMETRY": "1"`, `"DISABLE_ERROR_REPORTING": "1"`, and `"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"`.
+4. **After Switching to a Node in Another Country:**
+   - Confirm explicit loopback proxy (`--proxy http://127.0.0.1:<port>`) and TUN (`--noproxy '*'`) probes to `https://claude.ai/cdn-cgi/trace` exit via the **exact same IPv4** with no IPv6 leak.
+   - Check OS/browser timezone alignment against the new node's country if using web/desktop clients.
+   - Avoid immediately reusing an active OAuth session or stale `claude.ai` / `cf_clearance` cookies across continents within minutes.
 
 ## 5. Rollback Procedures
 

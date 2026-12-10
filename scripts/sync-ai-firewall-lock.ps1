@@ -3,8 +3,11 @@ param(
     [string]$UserHome = $env:USERPROFILE,
     [string]$RulePrefix = 'AiProxyGuard',
     [string]$TargetsJson = '',
+    [string]$NpmGlobalDir = '',
     [switch]$SkipClaudeDesktop,
     [switch]$SkipClaudeCli,
+    [switch]$SkipClaudeEmbeddedCode,
+    [switch]$SkipClaudeNpmSdk,
     [switch]$RequireClaudeCli,
     [switch]$AllowLanForClaudeSsh,
     [switch]$DisableCoworkService,
@@ -604,6 +607,129 @@ function Resolve-ClaudePackages {
     }
 }
 
+function Resolve-SingleLocalJunction {
+    param([string]$Path)
+    $link = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($link.LinkType -ne 'Junction') {
+        throw "Unsupported reparse point type '$($link.LinkType)' at: $Path"
+    }
+    $dests = @($link.Target | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($dests.Count -ne 1) {
+        throw "Unexpected junction target count for: $Path"
+    }
+    $target = [string]$dests[0]
+    if ($target.StartsWith('\??\')) { $target = $target.Substring(4) }
+    $norm = Assert-LocalAbsolutePath -Path $target -FieldName "junction target of $Path"
+    $normTrim = $norm.TrimEnd('\')
+    if ($normTrim -match '^[A-Za-z]:$') {
+        throw "Junction target cannot be a drive root: $norm"
+    }
+    $rootDrive = [System.IO.Path]::GetPathRoot($normTrim)
+    $drvInfo = New-Object System.IO.DriveInfo($rootDrive)
+    if ($drvInfo.DriveType -ne [System.IO.DriveType]::Fixed) {
+        throw "Junction target must reside on a local fixed drive: $normTrim"
+    }
+    if (-not (Test-Path -LiteralPath $normTrim -PathType Container)) {
+        throw "Junction target directory does not exist: $normTrim"
+    }
+    if (Test-IsReparsePoint -Path $normTrim) {
+        throw "Refusing chained reparse point target: $normTrim"
+    }
+    return $normTrim
+}
+
+function Find-ClaudeExecutables {
+    param(
+        [string]$BasePath,
+        [string]$Layout,
+        [string]$FileFilter,
+        [bool]$Recurse,
+        [bool]$SkipWildcardParentReparsePoints,
+        [System.Collections.Generic.List[string]]$DiscoveryErrors
+    )
+    # Walk from drive root so any reparse point along BasePath or its ancestors is rejected
+    # before reading children. Only script-owned layout components contain wildcards.
+    $baseFull  = [System.IO.Path]::GetFullPath($BasePath).TrimEnd('\')
+    $driveRoot = [System.IO.Path]::GetPathRoot($baseFull)
+    $baseParts = @($baseFull.Substring($driveRoot.Length).Split('\') | Where-Object { $_ })
+    $layParts  = @($Layout.Split('\') | Where-Object { $_ })
+    $parts     = $baseParts + $layParts
+
+    $pending = New-Object 'System.Collections.Generic.Stack[object]'
+    $pending.Push(@{ Path = $driveRoot; Index = 0; Optional = $false; FromWildcardParent = $false })
+
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        try {
+            try {
+                $attributes = [System.IO.File]::GetAttributes($node.Path)
+            } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+                if ($node.Optional) { continue }
+                throw
+            }
+            if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                if ($SkipWildcardParentReparsePoints -and $node.FromWildcardParent) {
+                    continue
+                }
+                throw "Refusing reparse point: $($node.Path)"
+            }
+            if (-not ($attributes -band [System.IO.FileAttributes]::Directory)) {
+                throw "Expected a directory: $($node.Path)"
+            }
+
+            if ($node.Index -lt $parts.Count) {
+                $part      = $parts[$node.Index]
+                $isLayout  = ($node.Index -ge $baseParts.Count)
+                $nextIndex = $node.Index + 1
+                $isLastLay = ($nextIndex -eq $parts.Count)
+                if ($isLayout -and $part.Contains('*')) {
+                    foreach ($dir in @(Get-ChildItem -LiteralPath $node.Path -Directory -Filter $part -Force -ErrorAction Stop)) {
+                        if ($dir.Name -like $part) {
+                            $pending.Push(@{
+                                Path               = $dir.FullName
+                                Index              = $nextIndex
+                                Optional           = $false
+                                FromWildcardParent = (-not $isLastLay)
+                            })
+                        }
+                    }
+                } else {
+                    $pending.Push(@{
+                        Path               = (Join-Path $node.Path $part)
+                        Index              = $nextIndex
+                        Optional           = $isLayout
+                        FromWildcardParent = $false
+                    })
+                }
+                continue
+            }
+
+            # Enumerate one directory at a time; never let provider -Recurse follow links
+            $enumFilter = if ($Recurse) { '*' } else { $FileFilter }
+            foreach ($child in @(Get-ChildItem -LiteralPath $node.Path -Filter $enumFilter -Force -ErrorAction Stop)) {
+                if ($child.PSIsContainer) {
+                    if ($Recurse) {
+                        $pending.Push(@{
+                            Path               = $child.FullName
+                            Index              = $node.Index
+                            Optional           = $false
+                            FromWildcardParent = $false
+                        })
+                    }
+                } elseif ($child.Name -like $FileFilter) {
+                    if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                        $DiscoveryErrors.Add("Claude executable scan: refusing reparse point: $($child.FullName)")
+                    } else {
+                        $child.FullName
+                    }
+                }
+            }
+        } catch {
+            $DiscoveryErrors.Add("Claude executable scan ($($node.Path)): $($_.Exception.Message)")
+        }
+    }
+}
+
 function Parse-StrictTargetsJson {
     param(
         [string]$JsonPath,
@@ -824,6 +950,88 @@ try {
         }
     }
 
+    # 2b. Built-in Claude Desktop embedded claude-code binaries (%LOCALAPPDATA%\Claude-Data\*\claude-code\*\*\*.exe)
+    $embeddedDiscoveryClean = $true
+    if (-not $SkipClaudeEmbeddedCode) {
+        $errBefore = $discoveryErrors.Count
+        $embFiles = @(Find-ClaudeExecutables -BasePath $UserHome -Layout 'AppData\Local\Claude-Data\*\claude-code' -FileFilter '*.exe' -Recurse $true -SkipWildcardParentReparsePoints $false -DiscoveryErrors $discoveryErrors)
+        $embeddedDiscoveryClean = ($discoveryErrors.Count -eq $errBefore)
+        $seenEmb = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($ef in ($embFiles | Sort-Object)) {
+            $normEf = [System.IO.Path]::GetFullPath($ef)
+            if (-not $seenEmb.Add($normEf)) { continue }
+            $tag = Get-ShortPathHash -Text $normEf -Len 12
+            & $addTarget "$RulePrefix Claude Desktop embedded Code ($tag) outbound loopback only" $normEf $strictLoopbackBlock 'strict-loopback' 'Block all non-loopback IPv4/IPv6 outbound for Claude Desktop embedded Code executable; allow loopback proxy only.'
+        }
+    }
+
+    # 2c. Built-in global npm Claude Agent SDK binaries (@anthropic-ai/claude-agent-sdk*/claude.exe)
+    $npmSdkDiscoveryClean = $true
+    if (-not $SkipClaudeNpmSdk) {
+        $errBefore = $discoveryErrors.Count
+        $effectiveNpmDir = ''
+        $explicitNpm = (-not [string]::IsNullOrWhiteSpace($NpmGlobalDir))
+        if ($explicitNpm) {
+            $expandedNpm = Expand-UserScopedPath -Template $NpmGlobalDir -TargetUserHome $UserHome
+            $effectiveNpmDir = (Assert-LocalAbsolutePath -Path $expandedNpm -FieldName 'NpmGlobalDir').TrimEnd('\')
+            if ($effectiveNpmDir -match '^[A-Za-z]:$') {
+                throw "NpmGlobalDir cannot be a drive root: $NpmGlobalDir"
+            }
+            if (-not (Test-Path -LiteralPath $effectiveNpmDir -PathType Container)) {
+                throw "NpmGlobalDir directory does not exist: $effectiveNpmDir"
+            }
+            if (Test-IsReparsePoint -Path $effectiveNpmDir) {
+                throw "Refusing reparse point NpmGlobalDir: $effectiveNpmDir"
+            }
+        } else {
+            $defaultNpmDir = Join-Path $UserHome 'AppData\Roaming\npm'
+            if (Test-Path -LiteralPath $defaultNpmDir) {
+                try {
+                    # Verify every ancestor above AppData\Roaming\npm is free of reparse points
+                    $npmDrive = [System.IO.Path]::GetPathRoot($defaultNpmDir)
+                    $npmParent = Split-Path -Path $defaultNpmDir -Parent
+                    $walkAnc = $npmDrive.TrimEnd('\')
+                    foreach ($seg in ($npmParent.Substring($npmDrive.Length).Split('\') | Where-Object { $_ })) {
+                        $walkAnc = "$walkAnc\$seg"
+                        if (Test-IsReparsePoint -Path $walkAnc) {
+                            throw "Refusing reparse point ancestor: $walkAnc"
+                        }
+                    }
+                    if (Test-IsReparsePoint -Path $defaultNpmDir) {
+                        $effectiveNpmDir = Resolve-SingleLocalJunction -Path $defaultNpmDir
+                        Write-Warning 'Detected junction at %APPDATA%\npm; resolved single local hop for WFP matching. Pass -NpmGlobalDir <physical-path> when installing the SYSTEM task to pin the path explicitly.'
+                    } else {
+                        $effectiveNpmDir = $defaultNpmDir
+                    }
+                } catch {
+                    $discoveryErrors.Add("Claude npm SDK root ($defaultNpmDir): $($_.Exception.Message)")
+                }
+            }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($effectiveNpmDir)) {
+            $npmLayouts = @(
+                'node_modules\@anthropic-ai\claude-agent-sdk*',
+                'node_modules\*\node_modules\@anthropic-ai\claude-agent-sdk*',
+                'node_modules\@*\*\node_modules\@anthropic-ai\claude-agent-sdk*'
+            )
+            $npmFiles = New-Object System.Collections.Generic.List[string]
+            foreach ($nl in $npmLayouts) {
+                foreach ($nf in @(Find-ClaudeExecutables -BasePath $effectiveNpmDir -Layout $nl -FileFilter 'claude.exe' -Recurse $false -SkipWildcardParentReparsePoints $true -DiscoveryErrors $discoveryErrors)) {
+                    $npmFiles.Add($nf)
+                }
+            }
+            $seenNpm = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($nf in ($npmFiles | Sort-Object)) {
+                $normNf = [System.IO.Path]::GetFullPath($nf)
+                if (-not $seenNpm.Add($normNf)) { continue }
+                $tag = Get-ShortPathHash -Text $normNf -Len 12
+                & $addTarget "$RulePrefix Claude npm SDK ($tag) outbound loopback only" $normNf $strictLoopbackBlock 'strict-loopback' 'Block all non-loopback IPv4/IPv6 outbound for npm Claude Agent SDK executable; allow loopback proxy only.'
+            }
+        }
+        $npmSdkDiscoveryClean = ($discoveryErrors.Count -eq $errBefore)
+    }
+
     # 3. Optional extra targets from -TargetsJson (strictly validated)
     $extraDiscoveryClean = $true
     if (-not [string]::IsNullOrWhiteSpace($TargetsJson)) {
@@ -910,7 +1118,7 @@ try {
     $existingByRuleId = @{}
     $staleRules       = New-Object System.Collections.Generic.List[object]
     $allManaged       = @(Get-ManagedRulesStrict -GroupName $RulePrefix)
-    $allDiscoveryClean = ($discoveryErrors.Count -eq 0 -and $storeDiscoveryClean -and $helperDiscoveryClean -and $extraDiscoveryClean -and ($SkipClaudeDesktop -or $claudePkgs.Count -gt 0))
+    $allDiscoveryClean = ($discoveryErrors.Count -eq 0 -and $storeDiscoveryClean -and $helperDiscoveryClean -and $embeddedDiscoveryClean -and $npmSdkDiscoveryClean -and $extraDiscoveryClean -and ($SkipClaudeDesktop -or $claudePkgs.Count -gt 0))
 
     foreach ($r in $allManaged) {
         $entry = Inspect-FirewallRuleFull -Rule $r

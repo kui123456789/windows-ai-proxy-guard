@@ -232,13 +232,22 @@ def run_ps(command: str):
     if not ps_exe or not os.path.isfile(ps_exe):
         return 1, "", "trusted_powershell_not_found"
     try:
+        # Read script body from stdin and invoke as a ScriptBlock to avoid Windows
+        # command-line length limits while writing zero temporary files to disk.
         res = subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", command],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; & ([scriptblock]::Create([Console]::In.ReadToEnd()))",
+            ],
+            input=command,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            timeout=60,
         )
         return res.returncode, (res.stdout or "").strip(), ("ps_stderr_present" if (res.stderr or "").strip() else "")
     except subprocess.TimeoutExpired:
@@ -247,7 +256,12 @@ def run_ps(command: str):
         return 126, "", "powershell_launch_error"
 
 
-def audit_windows_runtime(rule_prefix: str, state: dict) -> None:
+def audit_windows_runtime(
+    rule_prefix: str,
+    state: dict,
+    npm_global_dir: str = "",
+    strict_hardening: bool = False,
+) -> None:
     emit("=== 1. Windows Processes, Sockets, Proxy, Firewall & DNS Cache ===")
     if os.name != "nt":
         emit("  (skipped: non-Windows host)")
@@ -257,6 +271,15 @@ def audit_windows_runtime(rule_prefix: str, state: dict) -> None:
         emit("  [ERROR] Invalid --rule-prefix format.")
         state["incomplete"].append("invalid_rule_prefix")
         return
+    if npm_global_dir and (
+        not re.match(r"^[A-Za-z]:\\", npm_global_dir)
+        or re.search(r'["<>|\*\?\x00-\x1f]', npm_global_dir)
+        or re.search(r"(^|\\)\.\.(\\|$)", npm_global_dir)
+    ):
+        emit("  [ERROR] Invalid --npm-global-dir format.")
+        state["incomplete"].append("invalid_npm_global_dir")
+        return
+    npm_dir_ps = npm_global_dir.replace("'", "''")
 
     ps_script = f"""
 $ErrorActionPreference = 'Stop'
@@ -265,6 +288,8 @@ $out = [ordered]@{{
     profiles = @()
     rules = $null
     packages = @()
+    extraBinaries = $null
+    hostHardening = $null
     dnsMatches = @()
     claudeProcesses = @()
     claudeSockets = @()
@@ -289,32 +314,56 @@ foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction St
     }}
 }}
 
-# Query by Group first, fall back to literal prefix match for legacy rules
+# Query managed rules via HNetCfg.FwPolicy2 COM (fast, works non-admin, exposes all filter dimensions)
 $grpRules = @()
-try {{ $grpRules = @(Get-NetFirewallRule -Group '{rule_prefix}' -ErrorAction Stop) }} catch {{ $grpRules = @() }}
-if ($grpRules.Count -eq 0) {{
-    $grpRules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName.StartsWith('{rule_prefix} ', [System.StringComparison]::OrdinalIgnoreCase) }})
+try {{
+    $fwPol = New-Object -ComObject HNetCfg.FwPolicy2
+    $allFwRules = @($fwPol.Rules)
+    $grpRules = @($allFwRules | Where-Object {{ $_.Grouping -eq '{rule_prefix}' }})
+    if ($grpRules.Count -eq 0) {{
+        $grpRules = @($allFwRules | Where-Object {{ $_.Name -and $_.Name.StartsWith('{rule_prefix} ', [System.StringComparison]::OrdinalIgnoreCase) }})
+    }}
+}} catch {{
+    $out.errors += 'firewall_rules_query_failed'
 }}
 $missing = 0; $disabled = 0; $narrowed = 0
+$coveredPrograms = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($r in $grpRules) {{
-    $appF   = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
-    $portF  = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-    $addrF  = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
-    $svcF   = $r | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
-    $ifT    = $r | Get-NetFirewallInterfaceTypeFilter -ErrorAction SilentlyContinue
-    $ifF    = $r | Get-NetFirewallInterfaceFilter -ErrorAction SilentlyContinue
-    $secF   = $r | Get-NetFirewallSecurityFilter -ErrorAction SilentlyContinue
-    if (-not ($appF -and $appF.Program -and (Test-Path -LiteralPath $appF.Program -PathType Leaf))) {{ $missing++ }}
-    if ([string]$r.Enabled -ne 'True' -or [string]$r.Action -ne 'Block' -or [string]$r.Direction -ne 'Outbound' -or [string]$r.Profile -ne 'Any') {{ $disabled++ }}
+    $progPath = [string]$r.ApplicationName
+    $hasProg = [bool]((-not [string]::IsNullOrWhiteSpace($progPath)) -and (Test-Path -LiteralPath $progPath -PathType Leaf))
+    if (-not $hasProg) {{ $missing++ }}
+    # COM constants: Direction 2=Outbound, Action 0=Block, Profiles bitmask 1|2|4=7 (All=0x7FFFFFFF), Protocol 256=Any
+    $profOk = (([int]$r.Profiles -band 7) -eq 7)
+    $ruleBad = ((-not [bool]$r.Enabled) -or ([int]$r.Action -ne 0) -or ([int]$r.Direction -ne 2) -or (-not $profOk))
+    if ($ruleBad) {{ $disabled++ }}
+    $lp = [string]$r.LocalPorts
+    $rp = [string]$r.RemotePorts
+    $la = [string]$r.LocalAddresses
+    $sv = [string]$r.ServiceName
+    $it = [string]$r.InterfaceTypes
+    $ifCount = if ($null -eq $r.Interfaces) {{ 0 }} else {{ @($r.Interfaces).Count }}
+    $pkgId = ''; $luOwner = ''; $luAuth = ''; $ruAuth = ''
+    try {{ $pkgId = [string]$r.LocalAppPackageId }} catch {{}}
+    try {{ $luOwner = [string]$r.LocalUserOwner }} catch {{}}
+    try {{ $luAuth = [string]$r.LocalUserAuthorizedList }} catch {{}}
+    try {{ $ruAuth = [string]$r.RemoteUserAuthorizedList }} catch {{}}
     $isNarrow = (
-        (-not $portF) -or ([string]$portF.Protocol -ne 'Any') -or ([string]$portF.LocalPort -ne 'Any') -or ([string]$portF.RemotePort -ne 'Any') -or
-        (-not $addrF) -or ([string]$addrF.LocalAddress -ne 'Any') -or
-        (-not $svcF)  -or ([string]$svcF.Service -ne 'Any') -or
-        (-not $ifT)   -or ([string]$ifT.InterfaceType -ne 'Any') -or
-        (-not $ifF)   -or ([string]$ifF.InterfaceAlias -ne 'Any') -or
-        (-not $secF)  -or ([string]$secF.LocalUser -ne 'Any') -or ([string]$secF.RemoteUser -ne 'Any')
+        ([int]$r.Protocol -ne 256) -or
+        (-not [string]::IsNullOrWhiteSpace($lp) -and $lp -ne '*') -or
+        (-not [string]::IsNullOrWhiteSpace($rp) -and $rp -ne '*') -or
+        (-not [string]::IsNullOrWhiteSpace($la) -and $la -ne '*') -or
+        (-not [string]::IsNullOrWhiteSpace($sv) -and $sv -ne '*') -or
+        ($it -ine 'All') -or
+        ($ifCount -gt 0) -or
+        (-not [string]::IsNullOrWhiteSpace($pkgId)) -or
+        (-not [string]::IsNullOrWhiteSpace($luOwner)) -or
+        (-not [string]::IsNullOrWhiteSpace($luAuth)) -or
+        (-not [string]::IsNullOrWhiteSpace($ruAuth))
     )
     if ($isNarrow) {{ $narrowed++ }}
+    if ($hasProg -and -not $ruleBad -and -not $isNarrow) {{
+        try {{ [void]$coveredPrograms.Add([System.IO.Path]::GetFullPath($progPath)) }} catch {{}}
+    }}
 }}
 $out.rules = [ordered]@{{ total = $grpRules.Count; missingFile = $missing; disabled = $disabled; narrowed = $narrowed }}
 
@@ -325,6 +374,143 @@ foreach ($pn in @('Claude', 'AnthropicPBC.Claude')) {{
     }}
 }}
 
+# Safe discovery of Desktop embedded claude-code & global npm Claude Agent SDK binaries (no paths leaked)
+function Find-SafeExes([string]$baseDir, [string]$layout, [string]$filePat, [bool]$recurse, [bool]$skipWildcardLinks) {{
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) {{ return $found }}
+    $baseFull = [System.IO.Path]::GetFullPath($baseDir).TrimEnd('\\')
+    $drv = [System.IO.Path]::GetPathRoot($baseFull)
+    $bParts = @($baseFull.Substring($drv.Length).Split('\\') | Where-Object {{ $_ }})
+    $lParts = @($layout.Split('\\') | Where-Object {{ $_ }})
+    $parts = $bParts + $lParts
+    $stk = New-Object 'System.Collections.Generic.Stack[object]'
+    $stk.Push(@{{ Path = $drv; Index = 0; Optional = $false; WildParent = $false }})
+    while ($stk.Count -gt 0) {{
+        $nd = $stk.Pop()
+        try {{
+            $attrs = [System.IO.File]::GetAttributes($nd.Path)
+        }} catch {{
+            continue
+        }}
+        if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) {{
+            if ($skipWildcardLinks -and $nd.WildParent) {{ continue }}
+            continue
+        }}
+        if (-not ($attrs -band [System.IO.FileAttributes]::Directory)) {{ continue }}
+        if ($nd.Index -lt $parts.Count) {{
+            $pt = $parts[$nd.Index]
+            $isLay = ($nd.Index -ge $bParts.Count)
+            $nxt = $nd.Index + 1
+            $isLast = ($nxt -eq $parts.Count)
+            if ($isLay -and $pt.Contains('*')) {{
+                foreach ($d in @(Get-ChildItem -LiteralPath $nd.Path -Directory -Filter $pt -Force -ErrorAction SilentlyContinue)) {{
+                    if ($d.Name -like $pt) {{
+                        $stk.Push(@{{ Path = $d.FullName; Index = $nxt; Optional = $false; WildParent = (-not $isLast) }})
+                    }}
+                }}
+            }} else {{
+                $stk.Push(@{{ Path = (Join-Path $nd.Path $pt); Index = $nxt; Optional = $isLay; WildParent = $false }})
+            }}
+            continue
+        }}
+        $ef = if ($recurse) {{ '*' }} else {{ $filePat }}
+        foreach ($ch in @(Get-ChildItem -LiteralPath $nd.Path -Filter $ef -Force -ErrorAction SilentlyContinue)) {{
+            if ($ch.PSIsContainer) {{
+                if ($recurse) {{ $stk.Push(@{{ Path = $ch.FullName; Index = $nd.Index; Optional = $false; WildParent = $false }}) }}
+            }} elseif ($ch.Name -like $filePat -and -not ($ch.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {{
+                $found.Add([System.IO.Path]::GetFullPath($ch.FullName))
+            }}
+        }}
+    }}
+    return $found
+}}
+
+$embList = @(Find-SafeExes $env:USERPROFILE 'AppData\\Local\\Claude-Data\\*\\claude-code' '*.exe' $true $false | Sort-Object -Unique)
+$embCov = 0
+foreach ($ep in $embList) {{ if ($coveredPrograms.Contains($ep)) {{ $embCov++ }} }}
+
+$npmDir = '{npm_dir_ps}'
+$npmViaJunction = $false
+if ([string]::IsNullOrWhiteSpace($npmDir)) {{
+    $defNpm = Join-Path $env:USERPROFILE 'AppData\\Roaming\\npm'
+    if (Test-Path -LiteralPath $defNpm) {{
+        $ancSafe = $true
+        $nDrv = [System.IO.Path]::GetPathRoot($defNpm)
+        $nPar = Split-Path -Path $defNpm -Parent
+        $wAnc = $nDrv.TrimEnd('\\')
+        foreach ($seg in ($nPar.Substring($nDrv.Length).Split('\\') | Where-Object {{ $_ }})) {{
+            $wAnc = "$wAnc\\$seg"
+            $ai = Get-Item -LiteralPath $wAnc -Force -ErrorAction SilentlyContinue
+            if (-not $ai -or ($ai.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {{ $ancSafe = $false; break }}
+        }}
+        $ni = if ($ancSafe) {{ Get-Item -LiteralPath $defNpm -Force -ErrorAction SilentlyContinue }} else {{ $null }}
+        if ($ni -and ($ni.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {{
+            if ($ni.LinkType -eq 'Junction') {{
+                $tgts = @($ni.Target | Where-Object {{ -not [string]::IsNullOrWhiteSpace([string]$_) }})
+                if ($tgts.Count -eq 1) {{
+                    $t0 = [string]$tgts[0]
+                    if ($t0.StartsWith('\\??\\')) {{ $t0 = $t0.Substring(4) }}
+                    $tTrim = $t0.TrimEnd('\\')
+                    if ($tTrim -match '^[A-Za-z]:\\\\.+' -and (Test-Path -LiteralPath $tTrim -PathType Container)) {{
+                        $ti = Get-Item -LiteralPath $tTrim -Force -ErrorAction SilentlyContinue
+                        if ($ti -and -not ($ti.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {{
+                            $npmDir = $tTrim
+                            $npmViaJunction = $true
+                        }}
+                    }}
+                }}
+            }}
+        }} elseif ($ni -and $ni.PSIsContainer) {{
+            $npmDir = $defNpm
+        }}
+    }}
+}}
+$npmSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if (-not [string]::IsNullOrWhiteSpace($npmDir)) {{
+    foreach ($nl in @(
+        'node_modules\\@anthropic-ai\\claude-agent-sdk*',
+        'node_modules\\*\\node_modules\\@anthropic-ai\\claude-agent-sdk*',
+        'node_modules\\@*\\*\\node_modules\\@anthropic-ai\\claude-agent-sdk*'
+    )) {{
+        foreach ($np in @(Find-SafeExes $npmDir $nl 'claude.exe' $false $true)) {{ [void]$npmSet.Add($np) }}
+    }}
+}}
+$npmCov = 0
+foreach ($np in $npmSet) {{ if ($coveredPrograms.Contains($np)) {{ $npmCov++ }} }}
+
+$out.extraBinaries = [ordered]@{{
+    embeddedTotal = $embList.Count
+    embeddedCovered = $embCov
+    embeddedUncovered = ($embList.Count - $embCov)
+    npmSdkTotal = $npmSet.Count
+    npmSdkCovered = $npmCov
+    npmSdkUncovered = ($npmSet.Count - $npmCov)
+    npmViaJunction = $npmViaJunction
+}}
+
+# Host DNS hardening (SMHNR), Chrome/Edge WebRTC policies, and local timezone metadata
+function Read-RegStr([string]$regPath, [string]$valName) {{
+    try {{
+        $it = Get-ItemProperty -LiteralPath $regPath -Name $valName -ErrorAction Stop
+        $v = $it.$valName
+        if ($null -eq $v) {{ return $null }}
+        return [string]$v
+    }} catch {{ return $null }}
+}}
+$smhnrVal = Read-RegStr 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient' 'DisableSmartNameResolution'
+$tz = [System.TimeZoneInfo]::Local
+$out.hostHardening = [ordered]@{{
+    smhnrDisable = $smhnrVal
+    chromeWebRtcHklm = (Read-RegStr 'HKLM:\\SOFTWARE\\Policies\\Google\\Chrome' 'WebRtcIPHandlingPolicy')
+    chromeWebRtcHkcu = (Read-RegStr 'HKCU:\\SOFTWARE\\Policies\\Google\\Chrome' 'WebRtcIPHandlingPolicy')
+    edgeWebRtcHklm = (Read-RegStr 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' 'WebRtcLocalhostIpHandling')
+    edgeWebRtcHkcu = (Read-RegStr 'HKCU:\\SOFTWARE\\Policies\\Microsoft\\Edge' 'WebRtcLocalhostIpHandling')
+    edgeWrongKeyHklm = ($null -ne (Read-RegStr 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' 'WebRtcIPHandlingPolicy'))
+    edgeWrongKeyHkcu = ($null -ne (Read-RegStr 'HKCU:\\SOFTWARE\\Policies\\Microsoft\\Edge' 'WebRtcIPHandlingPolicy'))
+    timeZoneId = [string]$tz.Id
+    timeZoneOffset = [string]$tz.BaseUtcOffset
+}}
+
 try {{ $out.dnsMatches = @(Get-DnsClientCache -ErrorAction Stop | Select-Object -ExpandProperty Entry -Unique) }} catch {{ $out.errors += 'dns_cache_query_failed' }}
 
 $allProcs = @()
@@ -333,7 +519,7 @@ $claudePids = New-Object 'System.Collections.Generic.HashSet[int]'
 $pidName = @{{}}
 foreach ($pr in $allProcs) {{
     $pidName[[int]$pr.ProcessId] = [string]$pr.Name
-    if ($pr.Name -match '^(claude|cowork|claude-ssh|github-mcp|chrome-native-host)' -or ($pr.ExecutablePath -and $pr.ExecutablePath -match '\\\\WindowsApps\\\\(?:AnthropicPBC\\.)?Claude_')) {{
+    if ($pr.Name -match '^(claude|cowork|claude-ssh|github-mcp|chrome-native-host)' -or ($pr.ExecutablePath -and ($pr.ExecutablePath -match '\\\\WindowsApps\\\\(?:AnthropicPBC\\.)?Claude_' -or $pr.ExecutablePath -match '\\\\Claude-Data\\\\[^\\\\]+\\\\claude-code\\\\' -or $pr.ExecutablePath -match '\\\\@anthropic-ai\\\\claude-agent-sdk'))) {{
         [void]$claudePids.Add([int]$pr.ProcessId)
         $out.claudeProcesses += [string]$pr.Name
     }} elseif ($pr.Name -match '^(v2rayN|xray|sing-box|mihomo)\\.exe$') {{
@@ -407,6 +593,79 @@ $out | ConvertTo-Json -Depth 5 -Compress
     else:
         for pk in pkgs:
             emit(f"  ClaudePackage: Name={pk.get('name')} Version={pk.get('version')} SignatureKind={pk.get('signatureKind')} ExeCount={pk.get('exeCount')}")
+
+    eb = data.get("extraBinaries") or {}
+    emb_tot = int(eb.get("embeddedTotal") or 0)
+    emb_cov = int(eb.get("embeddedCovered") or 0)
+    emb_unc = int(eb.get("embeddedUncovered") or 0)
+    npm_tot = int(eb.get("npmSdkTotal") or 0)
+    npm_cov = int(eb.get("npmSdkCovered") or 0)
+    npm_unc = int(eb.get("npmSdkUncovered") or 0)
+    emit(
+        f"  ExtraClaudeBinaries: embedded_code={emb_cov}/{emb_tot} "
+        f"npm_sdk={npm_cov}/{npm_tot} npm_via_junction={bool(eb.get('npmViaJunction'))}"
+    )
+    if (rl.get("total") or 0) > 0 and (emb_unc > 0 or npm_unc > 0):
+        emit(
+            f"  [ALERT] Unprotected Claude binaries found outside '{rule_prefix}' rules "
+            f"(embedded_uncovered={emb_unc}, npm_sdk_uncovered={npm_unc}). Re-run sync-ai-firewall-lock.ps1."
+        )
+        state["leaks"].append("unprotected_claude_binaries")
+    elif emb_unc > 0 or npm_unc > 0:
+        emit(
+            f"  [INFO] Detected embedded/SDK Claude binaries without active '{rule_prefix}' rules "
+            f"(embedded={emb_tot}, npm_sdk={npm_tot})."
+        )
+
+    hh = data.get("hostHardening") or {}
+    smhnr_raw = hh.get("smhnrDisable")
+    smhnr_ok = (str(smhnr_raw) == "1")
+    smhnr_disp = str(smhnr_raw) if smhnr_raw is not None else "unset"
+    emit(f"  WindowsSMHNR: DisableSmartNameResolution={smhnr_disp} Status={'DISABLED_OK' if smhnr_ok else 'ENABLED_ADVISORY'}")
+    if not smhnr_ok:
+        emit("  [ADVISORY] Windows Smart Multi-Homed Name Resolution (SMHNR) is not disabled; under TUN mode, non-proxied apps may leak DNS to physical NIC/ISP resolvers.")
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:smhnr_not_disabled")
+
+    def _eval_webrtc(hklm_val, hkcu_val, wrong_key: bool = False):
+        vals = [str(v).strip() for v in (hklm_val, hkcu_val) if v is not None and str(v).strip() != ""]
+        if any(v == "disable_non_proxied_udp" for v in vals):
+            return "HARDENED"
+        if wrong_key:
+            return "WRONG_KEY_NAME"
+        if vals:
+            return "WEAK"
+        return "UNSET"
+
+    ch_hklm = hh.get("chromeWebRtcHklm")
+    ch_hkcu = hh.get("chromeWebRtcHkcu")
+    ch_st = _eval_webrtc(ch_hklm, ch_hkcu)
+    emit(f"  BrowserWebRTC(Chrome): Policy=WebRtcIPHandlingPolicy HKLM={ch_hklm or 'unset'} HKCU={ch_hkcu or 'unset'} Status={ch_st}")
+    if ch_st != "HARDENED":
+        emit("  [ADVISORY] Chrome WebRtcIPHandlingPolicy is not set to disable_non_proxied_udp.")
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:chrome_webrtc_not_hardened")
+
+    ed_hklm = hh.get("edgeWebRtcHklm")
+    ed_hkcu = hh.get("edgeWebRtcHkcu")
+    ed_wrong = bool(hh.get("edgeWrongKeyHklm") or hh.get("edgeWrongKeyHkcu"))
+    ed_st = _eval_webrtc(ed_hklm, ed_hkcu, wrong_key=ed_wrong)
+    emit(
+        f"  BrowserWebRTC(Edge): Policy=WebRtcLocalhostIpHandling HKLM={ed_hklm or 'unset'} "
+        f"HKCU={ed_hkcu or 'unset'} WrongChromeKeyPresent={ed_wrong} Status={ed_st}"
+    )
+    if ed_st == "WRONG_KEY_NAME":
+        emit("  [WARN] Microsoft Edge ignores Chrome's WebRtcIPHandlingPolicy; set WebRtcLocalhostIpHandling=disable_non_proxied_udp instead.")
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:edge_webrtc_wrong_policy_key")
+    elif ed_st != "HARDENED":
+        emit("  [ADVISORY] Microsoft Edge WebRtcLocalhostIpHandling is not set to disable_non_proxied_udp.")
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:edge_webrtc_not_hardened")
+
+    tz_id = hh.get("timeZoneId") or "unknown"
+    tz_off = hh.get("timeZoneOffset") or "unknown"
+    emit(f"  SystemTimeZone: Id={tz_id} BaseUtcOffset={tz_off} (advisory: verify alignment after switching proxy country)")
 
     proxy_procs = Counter(data.get("proxyProcesses") or [])
     claude_procs = Counter(data.get("claudeProcesses") or [])
@@ -768,6 +1027,92 @@ def audit_claude_logs(claude_log_dir: str, since_dt: datetime.datetime, until_dt
     emit(f"  EventCounts: {dict(counters) if counters else 'none_in_window'}")
 
 
+def classify_proxy_env_value(raw_val) -> str:
+    if raw_val is None:
+        return "unset"
+    s = str(raw_val).strip()
+    if not s:
+        return "unset"
+    probe = s if "://" in s else ("http://" + s)
+    try:
+        u = urllib.parse.urlsplit(probe)
+        host = (u.hostname or "").strip().lower()
+        if not host:
+            return "invalid"
+        if host == "localhost":
+            return "loopback"
+        ip = ipaddress.ip_address(host)
+        return "loopback" if ip.is_loopback else "non_loopback"
+    except ValueError:
+        return "non_loopback"
+    except Exception:
+        return "invalid"
+
+
+def audit_claude_settings(settings_path: str, state: dict, strict_hardening: bool = False) -> None:
+    emit("\n=== 4. Claude Code Client Privacy Settings Audit (Zero Secrets Printed) ===")
+    target = settings_path or os.path.expandvars(r"%USERPROFILE%\.claude\settings.json")
+    if not target or not os.path.isfile(target):
+        emit("  ClaudeCodeSettings: not_found")
+        return
+    try:
+        with open(target, "r", encoding="utf-8-sig", errors="replace") as f:
+            cfg = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        emit("  [INCOMPLETE] Failed to parse Claude Code settings.json.")
+        state["incomplete"].append("claude_settings_parse_error")
+        return
+    if not isinstance(cfg, dict):
+        emit("  [INCOMPLETE] Claude Code settings.json root is not a JSON object.")
+        state["incomplete"].append("claude_settings_parse_error")
+        return
+
+    env_map = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    privacy_flags = (
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DISABLE_TELEMETRY",
+        "DISABLE_ERROR_REPORTING",
+        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    )
+    flag_status = {}
+    missing_flags = []
+    for key in privacy_flags:
+        raw_v = env_map.get(key)
+        enabled = str(raw_v).strip().lower() in ("1", "true", "yes") if raw_v is not None else False
+        flag_status[key] = "ON" if enabled else "UNSET_OR_OFF"
+        if not enabled:
+            missing_flags.append(key)
+
+    proxy_summary = {}
+    non_loopback_proxies = []
+    for pkey in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        cls = classify_proxy_env_value(env_map.get(pkey))
+        proxy_summary[pkey] = cls
+        if cls in ("non_loopback", "invalid"):
+            non_loopback_proxies.append(f"{pkey}={cls}")
+
+    emit(
+        "  ClaudeCodeEnvPrivacy: "
+        + " ".join(f"{k}={v}" for k, v in flag_status.items())
+    )
+    emit(
+        "  ClaudeCodeEnvProxy: "
+        + " ".join(f"{k}={v}" for k, v in proxy_summary.items())
+    )
+    if missing_flags:
+        emit(
+            f"  [ADVISORY] Recommended Claude Code privacy env flags missing/off: {', '.join(missing_flags)}"
+        )
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:claude_code_privacy_flags_missing")
+    if non_loopback_proxies:
+        emit(
+            f"  [WARN] Claude Code proxy env points outside loopback: {', '.join(non_loopback_proxies)}"
+        )
+        if strict_hardening:
+            state["leaks"].append("hardening_gap:claude_code_non_loopback_proxy")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read-only, privacy-scrubbed leak auditor for Windows AI clients behind a local proxy."
@@ -776,7 +1121,10 @@ def main() -> int:
     parser.add_argument("--config-path", default="", help="Explicit path to generated Xray config.json (overrides --v2rayn-dir auto-detect).")
     parser.add_argument("--access-log", default="", help="Explicit path to Xray access log file (overrides auto-detect).")
     parser.add_argument("--claude-log-dir", default="", help="Optional override path for Claude Desktop logs directory.")
+    parser.add_argument("--claude-settings", default="", help="Optional override path for Claude Code settings.json.")
+    parser.add_argument("--npm-global-dir", default="", help="Optional explicit physical path for global npm root containing node_modules.")
     parser.add_argument("--rule-prefix", default="AiProxyGuard", help="Managed Windows Firewall rule group/prefix (default: AiProxyGuard).")
+    parser.add_argument("--strict-hardening", action="store_true", help="Treat host/browser/CLI hardening gaps (SMHNR, WebRTC policy, Claude Code privacy flags) as exit code 2.")
     parser.add_argument("--skip-windows-runtime", action="store_true", help="Skip live Windows PowerShell queries (useful for offline log/config fixture tests).")
     parser.add_argument("--window-minutes", type=int, default=60, help="Lookback window in minutes (default: 60).")
     parser.add_argument("--since", default="", help="Explicit window start 'YYYY-MM-DD HH:MM:SS' (overrides --window-minutes).")
@@ -793,13 +1141,20 @@ def main() -> int:
     state = {"leaks": [], "incomplete": []}
 
     if not args.skip_windows_runtime:
-        audit_windows_runtime(args.rule_prefix, state)
+        audit_windows_runtime(
+            args.rule_prefix,
+            state,
+            npm_global_dir=args.npm_global_dir,
+            strict_hardening=args.strict_hardening,
+        )
     if args.v2rayn_dir or args.config_path or args.access_log:
         audit_proxy_config_and_logs(args.v2rayn_dir, args.config_path, args.access_log, since_dt, until_dt, state)
     else:
         emit("\n=== 2. Proxy Config (Xray) & Access Log Audit ===")
         emit("  (skipped: pass --v2rayn-dir or --config-path/--access-log to audit proxy routing and logs)")
     audit_claude_logs(args.claude_log_dir, since_dt, until_dt)
+    if args.claude_settings or not args.skip_windows_runtime:
+        audit_claude_settings(args.claude_settings, state, strict_hardening=args.strict_hardening)
 
     emit("\n=== VERDICT ===")
     if state["leaks"]:

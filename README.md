@@ -16,17 +16,18 @@ Application-level proxy settings on Windows fail open on proxy restarts, QUIC (`
 
 1. **Fail-Closed Outbound Firewall Synchronizer** (`scripts/sync-ai-firewall-lock.ps1`)
    - Manages rules under `-Group $RulePrefix` with stable path-hashed rule IDs so coexisting MSIX/Store versions are created and verified **before** retiring old rules (zero upgrade swap gap).
-   - Supports both official Anthropic MSIX (`Claude_*__pzs8sxrjxfjjc`) and Microsoft Store (`AnthropicPBC.Claude_*__fnn82j28hfe8t`) across all fixed volumes, dynamically enumerating all helper `.exe` binaries (`-Force`).
-   - Optional `-AllowLanForClaudeSsh` relaxes only `claude-ssh-broker.exe` / `claude-ssh-proxy.exe` to `public-block`; optional `-TargetsJson` adds custom `static`, `junction-binary`, and `dynamic-glob` targets with strict schema validation.
+   - Supports official Anthropic MSIX (`Claude_*__pzs8sxrjxfjjc`), Microsoft Store (`AnthropicPBC.Claude_*__fnn82j28hfe8t`) across all fixed volumes (including all helper `.exe` binaries via `-Force`), **Desktop-downloaded embedded `claude-code` (`%LOCALAPPDATA%\Claude-Data\*\claude-code\*\*\*.exe`)**, Claude Code CLI, and **global npm Claude Agent SDK (`@anthropic-ai\claude-agent-sdk*\claude.exe`, direct and nested)**.
+   - Optional `-NpmGlobalDir "<physical-path>"` pins a relocated npm directory for `SYSTEM` tasks; `-AllowLanForClaudeSsh` relaxes only `claude-ssh-broker.exe` / `claude-ssh-proxy.exe` to `public-block`; `-TargetsJson` adds custom `static`, `junction-binary`, and `dynamic-glob` targets with strict schema validation.
    - Unified `Test-RuleAligned` check shared by `-OnlyIfChanged` and post-write `VERIFY` across all filter dimensions (`Profile`, `Protocol`, `LocalPort`, `RemotePort`, `LocalAddress`, `RemoteAddress`, `Service`, `InterfaceType`, `InterfaceAlias`, `Package`, `Owner`, `LocalUser`, `RemoteUser`), plus `ActiveStore` and firewall profile enforcement checks.
 2. **ACL-Hardened `SYSTEM` Auto-Sync Installer** (`scripts/install-firewall-autosync.ps1`)
    - Restricts deployment to a dedicated child directory under `%ProgramData%` after validating the ancestor chain (zero reparse points, safe parent ACLs).
    - Purges the directory DACL (`BUILTIN\Administrators` owner; strictly `SYSTEM:F`, `Administrators:F`, `Users:RX`), validates & copies optional `-TargetsJson` inside the hardened directory, writes a binding `manifest.json`, verifies SHA-256 parity, registers XSD-compliant 3-trigger Task Scheduler 1.2 XML (`AppX EventID=400 +10s`, `Logon +30s`, `Periodic 6h`), verifies a fresh `SYSTEM` run (`LastResult=0`), and rolls back automatically on failure.
-3. **Layered Routing & Remote-DoH DNS Blueprint** (`references/v2rayn-v5-routing-template.json`)
+3. **Layered Routing, Remote-DoH DNS & Host Hardening Blueprint** (`references/v2rayn-v5-routing-template.json`, `references/architecture-and-pitfalls.md`)
    - Includes both `routing.rules` (global `block udp/443` after LAN/game direct and **before** AI proxy; explicit `claude.ai`, `anthropic.com`, `clau.de`, `stripe`, `intercom`, `hcaptcha`, `sentry.io`, Google OAuth) and remote-DoH `dns.servers` (`skipFallback: true`) with v2rayN v5 vs v6/v7 notes.
+   - Documents Windows SMHNR disablement (`DisableSmartNameResolution=1`), Chrome vs Microsoft Edge WebRTC policy differences (`WebRtcIPHandlingPolicy` vs `WebRtcLocalhostIpHandling`), Claude Code `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and post-node-switch consistency checks.
 4. **Privacy-Scrubbed Leak Auditor** (`scripts/audit-proxy-leak.py`)
-   - Read-only Python 3.8+ standard-library auditor inspecting processes, active Claude sockets, WinINet proxy, firewall profiles/rules, DNS cache, Xray `config.json` / rotated access logs, and Claude Desktop system event counts.
-   - Never prints raw IPs, emails, UUIDs, URL credentials/queries, raw log lines, or user paths. Machine-readable exit codes: `0` (clean), `2` (leak/bypass detected), `3` (incomplete evidence / collection error).
+   - Read-only Python 3.8+ standard-library auditor inspecting processes, active Claude sockets, WinINet proxy, firewall profiles/rules, embedded `claude-code` & npm SDK firewall coverage, Windows SMHNR, Chrome/Edge WebRTC policies (flagging wrong Edge key names), local timezone metadata, Claude Code privacy flags, DNS cache, Xray `config.json` / rotated access logs, and Claude Desktop system event counts.
+   - Never prints raw IPs, emails, UUIDs, URL credentials/queries, raw log lines, or user paths. Machine-readable exit codes: `0` (clean), `2` (leak/bypass or `--strict-hardening` gap detected), `3` (incomplete evidence / collection error).
 
 ---
 
@@ -62,6 +63,15 @@ Application-level proxy settings on Windows fail open on proxy restarts, QUIC (`
      - `SYSTEM` 部署路径需限定在 `%ProgramData%` 专用子目录，逐级校验从盘符根到目标的所有祖先非重解析点与白名单 ACL，并用 `manifest.json` 绑定任务与托管文件，防止误删外来文件且支持自检失败自动回滚；
      - `-OnlyIfChanged` 与写后验证需统一校验全部过滤维度（含接口/包/用户过滤）及 `ActiveStore` 实际生效态，临时保护规则必须等到 `ActiveStore` 验证通过后才清理；
      - 审计脚本改用 Win32 `GetSystemDirectoryW` 定位受信任 `powershell.exe`，补齐 IPv6/URL/含空格用户路径脱敏，验证 DNS tag 实际路由指向 `proxy`，并对零证据/查询失败/损坏配置严格返回退出码 `3`（不误报 `CLEAN`）。
+6. **更新后二次巡检新抓出的 2 处漏锁 `claude.exe`（Desktop 内置 Code & 全局 npm SDK）**
+   - 仅锁 `WindowsApps` 与 `~/.local/bin/claude.exe` 仍会漏掉两类实际联网的二进制：
+     - Claude 桌面端内置 Code/Cowork 面板静默下载的 `%LOCALAPPDATA%\Claude-Data\*\claude-code\<版本>\<哈希>\claude.exe`（随内置 CLI 升级路径变动）；
+     - 全局 npm 工具包内嵌的 `@anthropic-ai\claude-agent-sdk*\claude.exe`（含嵌套在第三方全局 CLI `node_modules` 中的副本）。
+   - 脚本已新增从盘符根起逐级防重解析点的动态扫描与旧规则自动退役；若用户将 `%APPDATA%\npm` 通过目录 Junction 迁到其他本地固定盘，可通过 `-NpmGlobalDir "<物理路径>"` 在 `SYSTEM` 任务中显式钉死物理 WFP 路径。
+7. **TUN 模式下 Windows SMHNR 多网卡并发 DNS 与 Edge WebRTC 键名踩坑**
+   - **SMHNR 并发 DNS**：即使 TUN 网卡跃点数最低，Windows `Dnscache` 默认仍会向所有网卡并发发 DNS 查询；物理网卡指向本地路由器（国内运营商 DNS）且局域网段绕过 TUN 时，需设置 `HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution = 1`（建议重启生效）。
+   - **Microsoft Edge WebRTC 策略名与 Chrome 不同**：Chrome 生效键名是 `WebRtcIPHandlingPolicy`，而微软官方文档明确 Edge 生效键名为 **`WebRtcLocalhostIpHandling`**（值同为 `disable_non_proxied_udp`），填错键名 Edge 会静默忽略。`audit-proxy-leak.py` 已内置自动识别并提示误配。
+   - **Claude Code 非必要流量与切节点复核**：建议在 `~/.claude/settings.json` 中补齐 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，并在切换跨国代理节点后复核代理/TUN 双路径出口一致、系统与浏览器时区对齐以及旧会话 Cookie 清理。
 
 ### 适用场景与运行要求
 - **系统与运行环境**：Windows 10/11、Windows PowerShell 5.1+（兼容 PowerShell 7+）；使用泄露审计器需 **Python 3.8+**（零第三方依赖）。
@@ -85,14 +95,16 @@ Application-level proxy settings on Windows fail open on proxy restarts, QUIC (`
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR\scripts\install-firewall-autosync.ps1"
    ```
-   *(可选参数：`-TargetsJson "$SKILL_DIR\references\targets.example.json"`、`-RulePrefix MyGuard`、`-TaskName MyGuard-AutoSync`、`-IntervalHours 4`、`-AllowLanForClaudeSsh`、`-DisableCoworkService`、`-SkipClaudeDesktop`、`-SkipClaudeCli`、`-RequireClaudeCli`。)*
+   *(可选参数：`-TargetsJson "$SKILL_DIR\references\targets.example.json"`、`-NpmGlobalDir "D:\path\to\npm"`、`-RulePrefix MyGuard`、`-TaskName MyGuard-AutoSync`、`-IntervalHours 4`、`-AllowLanForClaudeSsh`、`-DisableCoworkService`、`-SkipClaudeDesktop`、`-SkipClaudeEmbeddedCode`、`-SkipClaudeNpmSdk`、`-SkipClaudeCli`、`-RequireClaudeCli`。)*
 3. **查看状态、ACL 与日志**（存在异常时返回非零退出码 `2`）
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR\scripts\install-firewall-autosync.ps1" -Status
    ```
-4. **会话后脱敏泄露审计**（退出码：`0` 无泄露 / `2` 发现泄露或策略失效 / `3` 证据不足）
+4. **会话后脱敏泄露审计**（退出码：`0` 无泄露 / `2` 发现泄露或 `--strict-hardening` 加固缺口 / `3` 证据不足）
    ```powershell
    python -B "$SKILL_DIR\scripts\audit-proxy-leak.py" --v2rayn-dir "D:\path\to\v2rayN" --window-minutes 60
+   # 严格模式：同时将 SMHNR / Chrome&Edge WebRTC / Claude Code 隐私开关纳入非零检查
+   python -B "$SKILL_DIR\scripts\audit-proxy-leak.py" --v2rayn-dir "D:\path\to\v2rayN" --strict-hardening
    ```
 5. **一键卸载计划任务（仅删清单内己方文件，保留防火墙规则、源脚本与未知文件）**
    ```powershell

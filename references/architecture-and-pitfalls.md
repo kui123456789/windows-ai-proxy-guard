@@ -4,9 +4,12 @@
 
 ```text
 +-------------------------------------------------------------------+
-| Layer 1: App Proxy Settings (WinINet / HTTP_PROXY -> 127.0.0.1)   |
-| - Normal traffic uses HTTP CONNECT via local loopback proxy       |
-| - Domain names resolve remotely on proxy exit (no local DNS leak) |
+| Layer 1: App Proxy, Browser WebRTC & Client Privacy Settings      |
+| - WinINet / HTTP_PROXY -> 127.0.0.1 (remote DNS on proxy exit)    |
+| - Chrome: WebRtcIPHandlingPolicy = disable_non_proxied_udp        |
+| - Edge:   WebRtcLocalhostIpHandling = disable_non_proxied_udp     |
+| - Claude Code env: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1     |
+|   + DISABLE_TELEMETRY=1 / DISABLE_ERROR_REPORTING=1               |
 +-------------------------------------------------------------------+
                                 |
                                 v
@@ -15,7 +18,9 @@
 | - Grouped under -Group $RulePrefix with path-hashed RuleId        |
 | - Strict loopback-only (127.0.0.0/8 + ::1):                       |
 |   Claude Desktop (claude.exe, cowork-svc.exe, ALL helper .exe)    |
+|   + Desktop embedded claude-code (%LOCALAPPDATA%\Claude-Data)     |
 |   + Claude Code CLI (~/.local/bin/claude.exe)                     |
+|   + Global npm Claude Agent SDK (@anthropic-ai/claude-agent-sdk*) |
 | - Public-block (allows loopback + RFC1918 + 100.64.0.0/10):       |
 |   Optional companion apps via -TargetsJson or -AllowLanForClaudeSsh|
 | - Verifies ALL filters + ActiveStore + enabled Firewall profiles  |
@@ -34,12 +39,13 @@
                                 |
                                 v
 +-------------------------------------------------------------------+
-| Layer 4: Local Proxy Routing & DNS (v2rayN / Xray / sing-box)     |
+| Layer 4: Local Proxy Routing, Remote DoH & Windows SMHNR Lock     |
 | - Explicit listen 127.0.0.1 (omitting listen binds 0.0.0.0)       |
 | - IPv6 leak probes -> block; LAN/CGNAT/game -> direct             |
 | - QUIC (UDP/443) -> block (AFTER LAN/game direct, BEFORE AI)      |
 | - AI + OAuth + Stripe + Intercom + hCaptcha + Sentry -> proxy     |
 | - AI DNS pinned to remote DoH (skipFallback: true) via proxy      |
+| - Windows DNSClient: DisableSmartNameResolution = 1 (no SMHNR)    |
 +-------------------------------------------------------------------+
 ```
 
@@ -75,3 +81,25 @@
 
 ### 8. Multi-Account Exit-IP Correlation (VMs / Containers)
 - Even with zero direct leaks, running a local VM/sandbox whose own proxy core routes through the same upstream exit node puts both environments on the same public IP. Isolate exit nodes if distinct accounts run on host and VM.
+
+### 9. Desktop Embedded `claude-code` & Global `npm` Claude Agent SDK Binaries
+- Claude Desktop downloads its own embedded `claude.exe` into `%LOCALAPPDATA%\Claude-Data\<pkg>\claude-code\<version>\<hash>\claude.exe` for the integrated Code/Cowork pane. Because this binary lives outside `WindowsApps` and rotates version+hash directories silently on self-update, rules covering only `WindowsApps` and `~/.local/bin/claude.exe` leave it unguarded.
+- Third-party global npm tools can also bundle `@anthropic-ai\claude-agent-sdk-win32-x64\claude.exe` either directly under `%APPDATA%\npm\node_modules` or nested inside another global package's `node_modules`.
+- **Fix:** `sync-ai-firewall-lock.ps1` walks both layouts safely from the drive root (rejecting reparse points on ancestors, `Claude-Data`, SDK dirs, and leaf `.exe` files while skipping unrelated `npm link` wildcard siblings), locks every discovered binary to `strict-loopback` with path-hashed rule IDs, and retires superseded versions only after new rules pass `ActiveStore` verification. If `%APPDATA%\npm` was moved to another local fixed drive via a directory junction, pass `-NpmGlobalDir "<physical-path>"` when installing the `SYSTEM` task so the physical WFP target is pinned explicitly.
+
+### 10. Windows SMHNR (Smart Multi-Homed Name Resolution) Under TUN Mode
+- Applications configured to use an HTTP/SOCKS loopback proxy resolve domains remotely on the proxy exit. However, non-proxy-aware processes relying on a TUN adapter (`xray_tun`, `sing-box`, Clash TUN) still query Windows `Dnscache`.
+- By default, Windows SMHNR sends parallel DNS queries across **all** active interfaces and accepts the fastest answer. If the physical NIC's DNS still points to a local router/ISP (which typically bypasses TUN via RFC1918 direct routes), DNS requests can leak to the domestic ISP resolver during proxy jitter.
+- **Fix:** Set `HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution` (`DWORD`) = `1`. `Dnscache` reads this policy on startup, so a full OS reboot is recommended for complete enforcement.
+
+### 11. Microsoft Edge vs Chrome WebRTC Policy Key Name Mismatch
+- Chrome / Chromium honors `WebRtcIPHandlingPolicy = disable_non_proxied_udp` under `Software\Policies\Google\Chrome`.
+- **Microsoft Edge does NOT use `WebRtcIPHandlingPolicy`.** Per Microsoft Edge Policy documentation, the active policy name under `HKLM` / `HKCU:\SOFTWARE\Policies\Microsoft\Edge` is **`WebRtcLocalhostIpHandling`** (`REG_SZ = disable_non_proxied_udp`).
+- Always verify after browser restart via `edge://policy` (status `OK`) and `chrome://policy`. `audit-proxy-leak.py` explicitly detects when the wrong Chrome key name was written under Edge's policy hive.
+
+### 12. Post-Node-Switch Hygiene & Claude Code Non-Essential Traffic
+- Switching proxy nodes across countries introduces non-network risk signals even when zero packets leak:
+  - **Proxy vs TUN parity:** Verify both explicit loopback proxy and TUN (`--noproxy '*'`) paths exit through the exact same public IPv4 and show zero IPv6/QUIC leakage.
+  - **Timezone alignment:** Compare OS/browser timezone against the new exit country's region if accessing `claude.ai` in a browser or timezone-aware desktop client.
+  - **Cross-region session jump:** Avoid immediately reusing the same OAuth session or stale `claude.ai` / `cf_clearance` cookies minutes after hopping continents.
+- **Claude Code privacy env flags:** In `%USERPROFILE%\.claude\settings.json` (`env`), combine `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` with `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, and `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` to suppress background non-core client requests.

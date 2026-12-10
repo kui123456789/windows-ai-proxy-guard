@@ -1,5 +1,5 @@
 {
-  "_comment": "Optional extra targets for scripts/sync-ai-firewall-lock.ps1 -TargetsJson. Supports %USERPROFILE% and %ProgramFiles% expansion. Built-in Claude Desktop (MSIX/Store + helpers) and Claude Code CLI do not need to be listed here.",
+  "_comment": "Optional extra targets for scripts/sync-ai-firewall-lock.ps1 -TargetsJson. Supports %USERPROFILE% and %ProgramFiles% expansion. Built-in Claude Desktop (MSIX/Store + helpers), Desktop embedded claude-code (%LOCALAPPDATA%\\Claude-Data), Claude Code CLI, and global npm Claude Agent SDK do not need to be listed here.",
   "targets": [
     {
       "kind": "static",

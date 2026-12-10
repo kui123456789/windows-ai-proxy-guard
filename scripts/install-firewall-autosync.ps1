@@ -5,10 +5,13 @@ param(
     [string]$DeployDir = '',
     [string]$UserHome = $env:USERPROFILE,
     [string]$TargetsJson = '',
+    [string]$NpmGlobalDir = '',
     [ValidateRange(1, 24)]
     [int]$IntervalHours = 6,
     [switch]$SkipClaudeDesktop,
     [switch]$SkipClaudeCli,
+    [switch]$SkipClaudeEmbeddedCode,
+    [switch]$SkipClaudeNpmSdk,
     [switch]$RequireClaudeCli,
     [switch]$AllowLanForClaudeSsh,
     [switch]$DisableCoworkService,
@@ -173,6 +176,34 @@ function Assert-ValidUserHome {
     }
     if ($MustExist -and -not (Test-Path -LiteralPath $norm -PathType Container)) {
         throw "UserHome directory does not exist: '$norm'."
+    }
+    return $norm
+}
+
+function Assert-ValidNpmGlobalDir {
+    param([string]$Path, [string]$TargetUserHome)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $homeTrim = $TargetUserHome.TrimEnd('\')
+    $expanded = [regex]::Replace($Path, '%USERPROFILE%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $homeTrim }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $expanded = [regex]::Replace($expanded, '%LOCALAPPDATA%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) (Join-Path $homeTrim 'AppData\Local') }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $expanded = [regex]::Replace($expanded, '%APPDATA%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) (Join-Path $homeTrim 'AppData\Roaming') }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($expanded -match '["<>|\*\?\x00-\x1f]' -or $expanded.StartsWith('\\') -or $expanded -notmatch '^[A-Za-z]:\\' -or $expanded -match '(^|\\)\.\.(\\|$)') {
+        throw "Invalid NpmGlobalDir path: '$Path'."
+    }
+    $norm = [System.IO.Path]::GetFullPath($expanded).TrimEnd('\')
+    if ($norm -match '^[A-Za-z]:$') {
+        throw "NpmGlobalDir cannot be a drive root: '$Path'."
+    }
+    if (-not (Test-Path -LiteralPath $norm -PathType Container)) {
+        throw "NpmGlobalDir directory does not exist: '$norm'."
+    }
+    $drv = [System.IO.Path]::GetPathRoot($norm)
+    $walk = $drv.TrimEnd('\')
+    foreach ($seg in ($norm.Substring($drv.Length).Split('\') | Where-Object { $_ })) {
+        $walk = "$walk\$seg"
+        if (Test-IsReparsePoint -Path $walk) {
+            throw "Refusing reparse point in NpmGlobalDir chain: '$walk'."
+        }
     }
     return $norm
 }
@@ -777,6 +808,7 @@ if ($Uninstall) {
 
 # Install / DryRun-Install validation
 $UserHome = Assert-ValidUserHome -Path $UserHome -MustExist $true
+$resolvedNpmGlobalDir = Assert-ValidNpmGlobalDir -Path $NpmGlobalDir -TargetUserHome $UserHome
 
 if (-not (Test-Path -LiteralPath $sourceScript -PathType Leaf)) {
     throw "Source script not found: $sourceScript"
@@ -832,13 +864,16 @@ $argList = @(
     '-OnlyIfChanged',
     '-LogFile', (Quote-WinArg $logFile)
 )
-if ($hasTargetsJson)       { $argList += @('-TargetsJson', (Quote-WinArg $deployTargets)) }
-if ($SkipClaudeDesktop)    { $argList += '-SkipClaudeDesktop' }
-if ($SkipClaudeCli)        { $argList += '-SkipClaudeCli' }
-if ($RequireClaudeCli)     { $argList += '-RequireClaudeCli' }
-if ($AllowLanForClaudeSsh) { $argList += '-AllowLanForClaudeSsh' }
-if ($DisableCoworkService) { $argList += '-DisableCoworkService' }
-if ($AllowMissing)         { $argList += '-AllowMissing' }
+if ($hasTargetsJson)         { $argList += @('-TargetsJson', (Quote-WinArg $deployTargets)) }
+if (-not [string]::IsNullOrWhiteSpace($resolvedNpmGlobalDir)) { $argList += @('-NpmGlobalDir', (Quote-WinArg $resolvedNpmGlobalDir)) }
+if ($SkipClaudeDesktop)      { $argList += '-SkipClaudeDesktop' }
+if ($SkipClaudeCli)          { $argList += '-SkipClaudeCli' }
+if ($SkipClaudeEmbeddedCode) { $argList += '-SkipClaudeEmbeddedCode' }
+if ($SkipClaudeNpmSdk)       { $argList += '-SkipClaudeNpmSdk' }
+if ($RequireClaudeCli)       { $argList += '-RequireClaudeCli' }
+if ($AllowLanForClaudeSsh)   { $argList += '-AllowLanForClaudeSsh' }
+if ($DisableCoworkService)   { $argList += '-DisableCoworkService' }
+if ($AllowMissing)           { $argList += '-AllowMissing' }
 $argStr  = $argList -join ' '
 $taskXml = Build-TaskXml -Name $TaskName -Prefix $RulePrefix -ExePath $psExe -Arguments $argStr -Hours $IntervalHours -IncludeEventTrigger $hasAppxLog
 
